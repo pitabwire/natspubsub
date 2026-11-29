@@ -405,9 +405,46 @@ func (jc *jetstreamConsumer) Nack(ctx context.Context, ids []driver.AckID) error
 
 		// Nack errors are typically non-fatal (e.g., already acked/nacked)
 		// and the gocloud.dev pubsub interface expects idempotent behaviour
-		_ = msg.Nak()
+		if delay := jc.nakDelay(msg); delay > 0 {
+			_ = msg.NakWithDelay(delay)
+		} else {
+			_ = msg.Nak()
+		}
 	}
 	return nil
+}
+
+// nakDelay returns how long JetStream should wait before redelivering a
+// nacked message: the consumer's BackOff entry for this delivery attempt
+// (the last entry once the attempts outnumber it), or 0 when the consumer has
+// no BackOff, which keeps the immediate redelivery of a plain Nak.
+//
+// JetStream applies BackOff only to ack timeouts; a plain Nak is redelivered
+// at once, so a handler that keeps failing (a dependency outage) would use up
+// MaxDeliver within milliseconds. Reusing the consumer's BackOff for nacks
+// gives failed handlers the same spacing as timed-out ones.
+func (jc *jetstreamConsumer) nakDelay(msg jetstream.Msg) time.Duration {
+	if jc.consumer == nil {
+		return 0
+	}
+	info := jc.consumer.CachedInfo()
+	if info == nil || len(info.Config.BackOff) == 0 {
+		return 0
+	}
+	return backoffForDelivery(info.Config.BackOff, msg)
+}
+
+// backoffForDelivery picks the BackOff entry for the message's delivery count
+// (1-based); unknown metadata maps to the first entry.
+func backoffForDelivery(backoff []time.Duration, msg jetstream.Msg) time.Duration {
+	idx := 0
+	if md, err := msg.Metadata(); err == nil && md.NumDelivered > 0 {
+		idx = int(md.NumDelivered) - 1
+	}
+	if idx >= len(backoff) {
+		idx = len(backoff) - 1
+	}
+	return backoff[idx]
 }
 
 func jsMessageAsFunc(msg jetstream.Msg) func(any) bool {
