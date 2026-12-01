@@ -393,6 +393,7 @@ func (jc *jetstreamConsumer) Ack(ctx context.Context, ids []driver.AckID) error 
 }
 
 func (jc *jetstreamConsumer) Nack(ctx context.Context, ids []driver.AckID) error {
+	delay := jc.nakDelay()
 	for _, id := range ids {
 		if err := ctx.Err(); err != nil {
 			return errorutil.Wrap(err, "context canceled during nack")
@@ -405,7 +406,7 @@ func (jc *jetstreamConsumer) Nack(ctx context.Context, ids []driver.AckID) error
 
 		// Nack errors are typically non-fatal (e.g., already acked/nacked)
 		// and the gocloud.dev pubsub interface expects idempotent behaviour
-		if delay := jc.nakDelay(msg); delay > 0 {
+		if delay > 0 {
 			_ = msg.NakWithDelay(delay)
 		} else {
 			_ = msg.Nak()
@@ -414,16 +415,24 @@ func (jc *jetstreamConsumer) Nack(ctx context.Context, ids []driver.AckID) error
 	return nil
 }
 
-// nakDelay returns how long JetStream should wait before redelivering a
-// nacked message: the consumer's BackOff entry for this delivery attempt
-// (the last entry once the attempts outnumber it), or 0 when the consumer has
+// nakDelay returns the delay to send with a Nak so that JetStream redelivers
+// the message on the consumer's BackOff schedule, or 0 when the consumer has
 // no BackOff, which keeps the immediate redelivery of a plain Nak.
 //
 // JetStream applies BackOff only to ack timeouts; a plain Nak is redelivered
 // at once, so a handler that keeps failing (a dependency outage) would use up
-// MaxDeliver within milliseconds. Reusing the consumer's BackOff for nacks
-// gives failed handlers the same spacing as timed-out ones.
-func (jc *jetstreamConsumer) nakDelay(msg jetstream.Msg) time.Duration {
+// MaxDeliver within milliseconds.
+//
+// The delay is the consumer's AckWait, not a BackOff entry. nats-server
+// (v2.15.x, consumer.processNak and checkPending) stores a delayed Nak as
+// delivered at now - AckWait + delay and redelivers once that is older than
+// BackOff[deliveries-1] (the last entry once deliveries outnumber it); with
+// BackOff set the server forces AckWait = BackOff[0]. A delay of AckWait
+// therefore records the message as delivered now, and the wait is exactly
+// the BackOff entry for this delivery. Sending BackOff[n-1] instead would wait
+// 2*BackOff[n-1] - BackOff[0]. Should a server ever treat the delay as
+// absolute, the wait degrades to BackOff[0], never to an immediate retry.
+func (jc *jetstreamConsumer) nakDelay() time.Duration {
 	if jc.consumer == nil {
 		return 0
 	}
@@ -431,20 +440,10 @@ func (jc *jetstreamConsumer) nakDelay(msg jetstream.Msg) time.Duration {
 	if info == nil || len(info.Config.BackOff) == 0 {
 		return 0
 	}
-	return backoffForDelivery(info.Config.BackOff, msg)
-}
-
-// backoffForDelivery picks the BackOff entry for the message's delivery count
-// (1-based); unknown metadata maps to the first entry.
-func backoffForDelivery(backoff []time.Duration, msg jetstream.Msg) time.Duration {
-	idx := 0
-	if md, err := msg.Metadata(); err == nil && md.NumDelivered > 0 {
-		idx = int(md.NumDelivered) - 1
+	if info.Config.AckWait > 0 {
+		return info.Config.AckWait
 	}
-	if idx >= len(backoff) {
-		idx = len(backoff) - 1
-	}
-	return backoff[idx]
+	return info.Config.BackOff[0]
 }
 
 func jsMessageAsFunc(msg jetstream.Msg) func(any) bool {

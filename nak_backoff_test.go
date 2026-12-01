@@ -96,36 +96,40 @@ func TestNackWithoutBackoffRedeliversImmediately(t *testing.T) {
 	}
 }
 
+// TestNackFollowsConsumerBackoff nacks the same message repeatedly and checks
+// that each redelivery waits the BackOff entry for that delivery: not earlier,
+// and not more than 1.5x later (a delay of BackOff[n-1] would wait
+// 2*BackOff[n-1] - BackOff[0], 7s for the 4s entry). Deliveries beyond the
+// list keep the last entry.
 func TestNackFollowsConsumerBackoff(t *testing.T) {
 	ctx := context.Background()
-	sub := openNakSubscription(ctx, t, []time.Duration{2 * time.Second, 30 * time.Second})
+	backoff := []time.Duration{time.Second, 2 * time.Second, 4 * time.Second}
+	sub := openNakSubscription(ctx, t, backoff)
 
-	first := receiveWithin(t, sub, 5*time.Second)
-	if first == nil {
+	msg := receiveWithin(t, sub, 5*time.Second)
+	if msg == nil {
 		t.Fatal("first delivery did not arrive")
 	}
-	nackedAt := time.Now()
-	first.Nack()
 
-	if early := receiveWithin(t, sub, time.Second); early != nil {
-		early.Ack()
-		t.Fatalf("redelivered after %s, want no redelivery before the first BackOff entry (2s)", time.Since(nackedAt))
-	}
-	again := receiveWithin(t, sub, 5*time.Second)
-	if again == nil {
-		t.Fatal("not redelivered after the first BackOff entry")
-	}
-	if waited := time.Since(nackedAt); waited < 2*time.Second {
-		t.Fatalf("redelivered after %s, want >= 2s", waited)
-	}
-	if n := numDelivered(t, again); n != 2 {
-		t.Fatalf("NumDelivered = %d, want 2", n)
-	}
+	waits := []time.Duration{time.Second, 2 * time.Second, 4 * time.Second, 4 * time.Second}
+	for i, want := range waits {
+		delivery := uint64(i + 1)
+		if n := numDelivered(t, msg); n != delivery {
+			t.Fatalf("NumDelivered = %d, want %d", n, delivery)
+		}
+		nackedAt := time.Now()
+		msg.Nack()
 
-	// The second failure uses the second entry: nothing within 5s.
-	again.Nack()
-	if early := receiveWithin(t, sub, 5*time.Second); early != nil {
-		early.Ack()
-		t.Fatal("second redelivery came before the second BackOff entry (30s)")
+		upper := want + want/2
+		msg = receiveWithin(t, sub, upper)
+		waited := time.Since(nackedAt)
+		if msg == nil {
+			t.Fatalf("nack of delivery %d: no redelivery within %s, want one after %s", delivery, upper, want)
+		}
+		if waited < want {
+			msg.Ack()
+			t.Fatalf("nack of delivery %d: redelivered after %s, want >= %s", delivery, waited, want)
+		}
 	}
+	msg.Ack()
 }
