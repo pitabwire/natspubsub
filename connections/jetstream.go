@@ -393,6 +393,7 @@ func (jc *jetstreamConsumer) Ack(ctx context.Context, ids []driver.AckID) error 
 }
 
 func (jc *jetstreamConsumer) Nack(ctx context.Context, ids []driver.AckID) error {
+	delay := jc.nakDelay()
 	for _, id := range ids {
 		if err := ctx.Err(); err != nil {
 			return errorutil.Wrap(err, "context canceled during nack")
@@ -405,9 +406,44 @@ func (jc *jetstreamConsumer) Nack(ctx context.Context, ids []driver.AckID) error
 
 		// Nack errors are typically non-fatal (e.g., already acked/nacked)
 		// and the gocloud.dev pubsub interface expects idempotent behaviour
-		_ = msg.Nak()
+		if delay > 0 {
+			_ = msg.NakWithDelay(delay)
+		} else {
+			_ = msg.Nak()
+		}
 	}
 	return nil
+}
+
+// nakDelay returns the delay to send with a Nak so that JetStream redelivers
+// the message on the consumer's BackOff schedule, or 0 when the consumer has
+// no BackOff, which keeps the immediate redelivery of a plain Nak.
+//
+// JetStream applies BackOff only to ack timeouts; a plain Nak is redelivered
+// at once, so a handler that keeps failing (a dependency outage) would use up
+// MaxDeliver within milliseconds.
+//
+// The delay is the consumer's AckWait, not a BackOff entry. nats-server
+// (v2.15.x, consumer.processNak and checkPending) stores a delayed Nak as
+// delivered at now - AckWait + delay and redelivers once that is older than
+// BackOff[deliveries-1] (the last entry once deliveries outnumber it); with
+// BackOff set the server forces AckWait = BackOff[0]. A delay of AckWait
+// therefore records the message as delivered now, and the wait is exactly
+// the BackOff entry for this delivery. Sending BackOff[n-1] instead would wait
+// 2*BackOff[n-1] - BackOff[0]. Should a server ever treat the delay as
+// absolute, the wait degrades to BackOff[0], never to an immediate retry.
+func (jc *jetstreamConsumer) nakDelay() time.Duration {
+	if jc.consumer == nil {
+		return 0
+	}
+	info := jc.consumer.CachedInfo()
+	if info == nil || len(info.Config.BackOff) == 0 {
+		return 0
+	}
+	if info.Config.AckWait > 0 {
+		return info.Config.AckWait
+	}
+	return info.Config.BackOff[0]
 }
 
 func jsMessageAsFunc(msg jetstream.Msg) func(any) bool {
