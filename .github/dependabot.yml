@@ -17,6 +17,7 @@ updates:
     labels:
       - "dependencies"
       - "go"
+      - "auto-merge"
     groups:
       # Group Go dependencies to reduce PR noise
       go-dependencies:
